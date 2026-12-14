@@ -17,6 +17,7 @@ OUT = os.path.join(ROOT, 'emergentes.json')
 HIST = os.path.join(ROOT, 'history.json')
 OVERPASS = os.environ.get('OVERPASS_URL', 'https://overpass-api.de/api/interpreter')
 DENUE_TOKEN = os.environ.get('DENUE_TOKEN', '').strip()
+TM_KEY = os.environ.get('TICKETMASTER_KEY', '').strip()
 
 # (sur, oeste, norte, este)
 CITIES = {
@@ -166,6 +167,28 @@ def denue_growth(lat, lng, radius=1000):
     return {'total': len(rows), 'nuevos12m': new, 'pct': round(100 * new / len(rows), 1)}
 
 
+def events_near(lat, lng, radius_km=2, days=45):
+    """Próximos eventos cerca de la zona (Ticketmaster Discovery API, opcional). [] si no hay llave o falla."""
+    if not TM_KEY: return []
+    now = datetime.datetime.utcnow().replace(microsecond=0)
+    q = urllib.parse.urlencode({'apikey': TM_KEY, 'latlong': '%s,%s' % (lat, lng), 'radius': radius_km, 'unit': 'km', 'countryCode': 'MX',
+                                'startDateTime': now.isoformat() + 'Z', 'endDateTime': (now + datetime.timedelta(days=days)).isoformat() + 'Z',
+                                'size': 8, 'sort': 'date,asc', 'locale': '*'})
+    try:
+        data = json.loads(http('https://app.ticketmaster.com/discovery/v2/events.json?' + q, timeout=60))
+    except Exception as e:
+        print('  Ticketmaster falló:', e, file=sys.stderr); return []
+    out = []
+    for ev in (data.get('_embedded') or {}).get('events', []):
+        try:
+            venues = (ev.get('_embedded') or {}).get('venues') or [{}]
+            out.append({'name': ev.get('name', '')[:90], 'date': (ev.get('dates') or {}).get('start', {}).get('localDate', ''),
+                        'venue': venues[0].get('name', ''), 'url': ev.get('url', '')})
+        except Exception: pass
+    time.sleep(0.4)
+    return out[:5]
+
+
 def main():
     today = datetime.date.today().isoformat()
     try: hist = json.load(open(HIST, encoding='utf-8'))
@@ -188,6 +211,7 @@ def main():
                 before = prev['grid'].get(z['cell'], 0)
                 g = round(100 * (z['score'] - before) / max(before, GROW_MIN_SCORE), 0)
             dn = denue_growth(z['lat'], z['lng'])
+            evs = events_near(z['lat'], z['lng'])
             growing = (g is not None and g >= GROW_MIN_PCT and z['score'] >= GROW_MIN_SCORE) or (dn is not None and dn['pct'] >= 20)
             why = []
             if g is not None: why.append('densidad %+d%% vs hace %d días' % (g, (datetime.date.fromisoformat(today) - datetime.date.fromisoformat(prev['date'])).days))
@@ -195,7 +219,7 @@ def main():
             mix = ', '.join('%s %d' % (a, b) for a, b in z['mix'].items())
             out.append({'id': '%s-%s' % (cid, z['cell']), 'name': z['name'] or ('Zona de ' + LABEL[z['dom']].lower()), 'type': LABEL[z['dom']],
                         'lat': z['lat'], 'lng': z['lng'], 'r': z['r'], 'score': z['score'], 'growing': bool(growing),
-                        'growthPct': g, 'denue': dn, 'note': ('Detectada con OpenStreetMap: %d lugares (%s).' % (z['count'], mix)) + (' ' + '; '.join(why) + '.' if why else '')})
+                        'growthPct': g, 'denue': dn, 'events': evs, 'note': ('Detectada con OpenStreetMap: %d lugares (%s).' % (z['count'], mix)) + (' ' + '; '.join(why) + '.' if why else '')})
         result[cid] = out; ok += 1
         snaps.append({'date': today, 'grid': grid})
         hist[cid] = snaps[-12:]
@@ -206,7 +230,7 @@ def main():
     except Exception: old = {'cities': {}}
     for cid, v in result.items():
         if v is None: result[cid] = old.get('cities', {}).get(cid, [])
-    json.dump({'generated': today, 'sources': ['OpenStreetMap'] + (['DENUE INEGI'] if DENUE_TOKEN else []), 'cities': result}, open(OUT, 'w', encoding='utf-8'), ensure_ascii=False, indent=1)
+    json.dump({'generated': today, 'sources': ['OpenStreetMap'] + (['DENUE INEGI'] if DENUE_TOKEN else []) + (['Ticketmaster'] if TM_KEY else []), 'cities': result}, open(OUT, 'w', encoding='utf-8'), ensure_ascii=False, indent=1)
     json.dump(hist, open(HIST, 'w', encoding='utf-8'), ensure_ascii=False, separators=(',', ':'))
     print('Listo:', {k: len(v) for k, v in result.items()})
 
